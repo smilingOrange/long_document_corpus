@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import multiprocessing as mp
 import os
@@ -13,7 +14,7 @@ from fastapi.responses import Response
 from huggingface_hub import snapshot_download
 
 MODEL_ID = os.getenv("MODEL_ID", "Unbabel/wmt23-cometkiwi-da-xl")
-BATCH_SIZE = int(os.getenv("BATCH_SIZE", "64"))
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "16"))
 OUTPUT_DIR = Path("/workspace/outputs")
 
 _WORKER_MODEL = None
@@ -36,6 +37,7 @@ def _init_worker(gpu_queue: Any, model_ckpt: str) -> None:
     gpu_id = gpu_queue.get()
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu_id
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     import torch
     from comet import load_from_checkpoint
@@ -44,18 +46,38 @@ def _init_worker(gpu_queue: Any, model_ckpt: str) -> None:
     global _WORKER_MODEL
     _WORKER_MODEL = load_from_checkpoint(model_ckpt)
     _WORKER_MODEL.eval()
+    _WORKER_MODEL.to("cuda")
 
 
 def _predict_shard(pairs: list[dict[str, str]], batch_size: int) -> list[float]:
     if not pairs:
         return []
-    result = _WORKER_MODEL.predict(
-        pairs,
-        batch_size=batch_size,
-        gpus=1,
-        progress_bar=False,
-    )
-    return [float(s) for s in result.scores]
+
+    import torch
+
+    bs = max(1, batch_size)
+    while True:
+        try:
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                result = _WORKER_MODEL.predict(
+                    pairs,
+                    batch_size=bs,
+                    gpus=1,
+                    num_workers=0,  # Avoid forking CUDA-initialized DataLoader workers
+                    progress_bar=False,
+                )
+            return [float(s) for s in result.scores]
+        except torch.OutOfMemoryError:
+            _WORKER_MODEL._trainer = None
+            gc.collect()
+            torch.cuda.empty_cache()
+            if bs <= 1:
+                raise
+            bs = max(1, bs // 2)
+        finally:
+            _WORKER_MODEL._trainer = None
+            gc.collect()
+            torch.cuda.empty_cache()
 
 
 @asynccontextmanager
@@ -63,7 +85,7 @@ async def lifespan(app: FastAPI):
     global _EXECUTOR, _GPU_IDS
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Pre-download checkpoint once to FSx cache so workers do not race on download
+    # Pre-download checkpoint once to cache so workers do not race on download
     repo_dir = Path(snapshot_download(repo_id=MODEL_ID))
     ckpt_candidates = list(repo_dir.rglob("*.ckpt"))
     if not ckpt_candidates:
