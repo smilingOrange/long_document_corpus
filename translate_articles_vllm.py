@@ -76,7 +76,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=4096,
+        default=32000,
         help="Max completion tokens per request (default: 4096)",
     )
     parser.add_argument(
