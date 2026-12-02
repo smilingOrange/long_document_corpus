@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime, timezone
 
 # --- Default Configuration ---
-DEFAULT_INPUT_JSONL = "article_sentences.jsonl"
+DEFAULT_INPUT_JSONL = "aligned_articles.jsonl"
 DEFAULT_OUTPUT_JSONL = "scored_articles.jsonl"
 DEFAULT_FAILURES_JSONL = "scoring_failures.jsonl"
 DEFAULT_BATCH_PAIRS = 4096  # ~512 pairs per GPU across 8x H100s
@@ -20,7 +20,7 @@ DEFAULT_BATCH_PAIRS = 4096  # ~512 pairs per GPU across 8x H100s
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Score segmented EN-HI sentence pairs against the COMETKiwi FastAPI server."
+        description="Score aligned EN-HI sentence pairs against the COMETKiwi FastAPI server."
     )
     parser.add_argument(
         "--url",
@@ -30,7 +30,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--input",
         default=DEFAULT_INPUT_JSONL,
-        help=f"Segmented articles JSONL (default: {DEFAULT_INPUT_JSONL})",
+        help=f"Aligned (or segmented) articles JSONL (default: {DEFAULT_INPUT_JSONL})",
     )
     parser.add_argument(
         "--output",
@@ -65,6 +65,15 @@ def parse_args() -> argparse.Namespace:
         choices=["fail", "truncate"],
         default="fail",
         help="How to handle articles where len(sentences_en) != len(sentences_hi) (default: fail)",
+    )
+    parser.add_argument(
+        "--min-coverage",
+        type=float,
+        default=0.0,
+        help=(
+            "Minimum Vecalign sentence coverage [0.0..1.0] required on both EN and HI "
+            "to score an aligned article (default: 0.0 = disabled)"
+        ),
     )
     parser.add_argument(
         "--ddof",
@@ -192,7 +201,7 @@ def load_processed_keys(
                 try:
                     rec = json.loads(line)
                     query = rec.get("query", "")
-                    url = rec.get("url", "")
+                    url = rec.get("url") or ""
                     idx = rec.get("article_index", 0)
                     if query:
                         processed.add(make_article_key(query, url, idx))
@@ -209,7 +218,7 @@ def load_processed_keys(
                 try:
                     rec = json.loads(line)
                     query = rec.get("query", "")
-                    url = rec.get("url", "")
+                    url = rec.get("url") or ""
                     idx = rec.get("article_index", 0)
                     if query:
                         processed.add(make_article_key(query, url, idx))
@@ -242,7 +251,7 @@ def load_pending_articles(
                 continue
 
             query = rec.get("query", "")
-            url = rec.get("url", "") or ""
+            url = rec.get("url") or ""
             idx = rec.get("article_index", 0)
             key = make_article_key(query, url, idx)
 
@@ -297,9 +306,33 @@ def build_scored_record(
         "comet_score_max": stats["max"],
         "comet_score_min": stats["min"],
         "comet_model": comet_model,
-        "source_segmented_at": article.get("segmented_at"),
+        "source_translated_at": article.get("source_translated_at"),
+        "source_segmented_at": article.get("source_segmented_at") or article.get("segmented_at"),
+        "source_aligned_at": article.get("aligned_at"),
         "scored_at": datetime.now(timezone.utc).isoformat(),
     }
+
+    # Carry forward Vecalign diagnostic metadata when input comes from aligned_articles.jsonl
+    optional_alignment_fields = (
+        "original_sentence_count_en",
+        "original_sentence_count_hi",
+        "bead_types",
+        "bead_type_counts",
+        "missing_en",
+        "missing_en_count",
+        "extra_hi",
+        "extra_hi_count",
+        "en_coverage",
+        "hi_coverage",
+        "alignment_costs",
+        "alignment_cost_mean",
+        "alignment_model",
+        "segmentation_model",
+    )
+    for field in optional_alignment_fields:
+        if field in article and article[field] is not None:
+            record[field] = article[field]
+
     if truncated:
         record["count_mismatch_truncated"] = True
     return record
@@ -316,6 +349,10 @@ def write_failure(f_fail, article: dict, error_type: str, error_message: str) ->
         "error_message": error_message,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+    if "en_coverage" in article:
+        failure_record["en_coverage"] = article["en_coverage"]
+    if "hi_coverage" in article:
+        failure_record["hi_coverage"] = article["hi_coverage"]
     f_fail.write(json.dumps(failure_record, ensure_ascii=False) + "\n")
     f_fail.flush()
 
@@ -349,6 +386,9 @@ def main() -> None:
     args = parse_args()
     if args.batch_pairs < 1:
         print("Error: --batch-pairs must be >= 1")
+        sys.exit(1)
+    if not 0.0 <= args.min_coverage <= 1.0:
+        print("Error: --min-coverage must be between 0.0 and 1.0")
         sys.exit(1)
 
     stop_requested = False
@@ -418,6 +458,25 @@ def main() -> None:
                 print(f"[{done}/{total_pending}] Failed ({article.get('query')}) -> empty sentences")
                 continue
 
+            if args.min_coverage > 0.0:
+                en_cov = article.get("en_coverage")
+                hi_cov = article.get("hi_coverage")
+                if en_cov is not None and hi_cov is not None:
+                    if float(en_cov) < args.min_coverage or float(hi_cov) < args.min_coverage:
+                        write_failure(
+                            f_fail,
+                            article,
+                            "low_alignment_coverage",
+                            f"Alignment coverage below {args.min_coverage:.2f} (en={en_cov}, hi={hi_cov}).",
+                        )
+                        done += 1
+                        err_count += 1
+                        print(
+                            f"[{done}/{total_pending}] Failed ({article.get('query')}) -> "
+                            f"low coverage (en={en_cov}, hi={hi_cov})"
+                        )
+                        continue
+
             truncated = False
             if len(en_list) != len(hi_list):
                 if args.mismatch_policy == "fail":
@@ -439,6 +498,26 @@ def main() -> None:
                 hi_list = hi_list[:pair_len]
                 truncated = True
 
+            # Drop any accidental blank pairs safely while keeping EN/HI lists synchronized
+            non_empty_pairs = [
+                (en.strip(), hi.strip())
+                for en, hi in zip(en_list, hi_list)
+                if en.strip() and hi.strip()
+            ]
+            if not non_empty_pairs:
+                write_failure(
+                    f_fail,
+                    article,
+                    "empty_sentences",
+                    "All sentence pairs were whitespace-only.",
+                )
+                done += 1
+                err_count += 1
+                print(f"[{done}/{total_pending}] Failed ({article.get('query')}) -> whitespace-only pairs")
+                continue
+
+            en_list = [p[0] for p in non_empty_pairs]
+            hi_list = [p[1] for p in non_empty_pairs]
             valid_queue.append((article, en_list, hi_list, truncated))
 
         # Group articles into batches up to args.batch_pairs for optimal 8x H100 sharding
